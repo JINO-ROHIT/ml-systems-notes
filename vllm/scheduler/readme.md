@@ -1,6 +1,6 @@
-### the scheduler
+# the scheduler
 
-the scheduler in my opinion is the core of a serving engine. it decides which requests to process, how many tokens to process for each request in a given iteration, which requests to preempt and coordinates the allocation of kv cache blocks.
+the scheduler in my opinion is the core of a serving engine. it decides which requests to process, how many tokens to process for each batch in a given iteration, which requests to preempt and coordinates the allocation of kv cache blocks.
 
 a good scheduling algorithm is the difference between a user waiting too long for a response and getting one almost immediately. the goal is to minimize time to first token (TTFT) and inter-token latency (ITL) while maximizing throughput.
 
@@ -11,7 +11,7 @@ reference - https://docs.vllm.ai/en/stable/configuration/engine_args/#observabil
 we first look at the main scheduler class script(/vllm/v1/core/sched/scheduler.py)
 
 
-#### initialization
+## initialization
 
 i see a bunch of important params already being used here.
 
@@ -19,7 +19,7 @@ i see a bunch of important params already being used here.
 
 this is the maximum number of sequences the model runner is configured to process in a single iteration.
 
-say you have 1000 incoming requests and max_num_seqs = 256. at most 256 requests can be running concurrently rank. the remaining requests wait for their turn.
+say you have 1000 incoming requests and max_num_seqs = 256. at most 256 requests can be running concurrently on a rank. the remaining requests wait for their turn.
 
 this parameter is also used to determine the size of per-request buffers and cuda graph capture sizes.
 
