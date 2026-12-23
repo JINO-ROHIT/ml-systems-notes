@@ -215,3 +215,59 @@ num_new_tokens = (
 - `num_output_placeholders` - positions reserved for outputs from steps still in flight with async scheduling.(ill come back to async stuff later)
 - `num_computed_tokens` - how far we've progressed through the sequence. this can include work we've already scheduled on the gpu.
 
+
+##### block 4 - how much of that work fits?
+
+```python
+if 0 < long_prefill_token_threshold < num_new_tokens:
+    num_new_tokens = long_prefill_token_threshold
+num_new_tokens = min(
+    num_new_tokens, token_budget, input_budget - draft_slots
+)
+```
+
+long_prefill_token_threshold limits how many tokens a single long prefill request can consume in one scheduling iteration.
+
+say we have a token budget of 2048 and three incoming requests.
+
+| Request | Prompt length |
+|---|---:|
+| A | 10000 |
+| B | 100 |
+| C | 200 |
+
+case 1 - long_prefill_token_threshold = 0 (disabled)
+
+| Request | Tokens scheduled | Budget remaining |
+|---|---:|---:|
+| A | 2048 | 0 |
+| B | 0 | 0 |
+| C | 0 | 0 |
+
+A consumes the entire token budget. B and C have to wait even though their prompts are relatively small.
+
+case 2 - long_prefill_token_threshold = 1024
+
+| Request | Tokens scheduled | Budget remaining |
+|---|---:|---:|
+| A | 1024 | 1024 |
+| B | 100 | 924 |
+| C | 200 | 724 |
+
+B and C can now complete their prefill in the very first iteration, improving their TTFT.
+
+
+say B had 1000 tokens left instead of 3. after scheduling A we'd have 7 tokens left. with an effective long prefill threshold of 3, B can use 3 and C still gets a chance to run. if B is the only request, the scheduler disables this cap.
+
+
+```python
+num_new_tokens = min(
+    num_new_tokens,
+    self.max_model_len
+    - request.num_computed_tokens
+    - self.num_sampled_tokens_per_step,
+)
+```
+
+this block is a check to ensure we dont exceed the model context length.
+
