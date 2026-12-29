@@ -271,3 +271,105 @@ num_new_tokens = min(
 
 this block is a check to ensure we dont exceed the model context length.
 
+
+##### block 5 - can we store the kv?
+
+```python
+while True:
+    new_blocks = self.kv_cache_manager.allocate_slots(
+        request,
+        num_new_tokens,
+        num_lookahead_tokens=self.num_lookahead_tokens,
+    )
+
+    if new_blocks is not None:
+        # The request can be scheduled.
+        break
+```
+
+say each block holds 16 tokens. if we've computed 31 tokens for A, token 32 still fits in the second block. token 33 needs a third block. this is why we check `new_blocks is not None`. getting back zero new blocks can still mean success. why? it means we have sufficient space to store for the request within the existing block already.
+
+
+when we cannot create a new kv block when its actually needed is when pre-emption happens.
+
+```python
+if self.policy == SchedulingPolicy.PRIORITY:
+    preempted_req = max(
+        self.running,
+        key=lambda r: (r.priority, r.arrival_time),
+    )
+else:
+    preempted_req = self.running[-1]
+```
+
+say A needs a new block and we have none left. under fcfs we'd pick B, the last request in `self.running`. if we can free B's blocks immediately, we preempt B and retry A's allocation.
+
+
+##### block 6 - add A and B to this batch
+
+
+```python
+scheduled_running_reqs.append(request)
+request_id = request.request_id
+req_to_new_blocks[request_id] = new_blocks
+num_scheduled_tokens[request_id] = num_new_tokens
+token_budget -= num_new_tokens
+input_budget -= num_new_tokens + draft_slots
+req_index += 1
+```
+
+this block is also pretty simple. once we success on allocating kv cache successfully, we add the new request onto the list of running requests and adjust the token budget accordingly for the current run.
+
+
+##### block 7 - can we admit another request?
+
+```python
+stopped_on_kv = bool(preempted_reqs)
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+    if self.cache_aware_window and not defer_prefills:
+        self._reorder_waiting_by_cached_prefix()
+```
+
+if we just preempted B, we skip the waiting loop for this round. otherwise we could end up trying to admit B again immediately. when enabled, cache aware admission can reorder eligible requests near the front of the fcfs queue to favour longer cached prefixes.
+
+each waiting queue has a corresponding deque for requests we might have to skip during this scan -
+
+```python
+step_skipped_waiting: deque[Request] = deque()
+step_skipped_kv_holding: deque[Request] = deque()
+step_skipped_async_kv: deque[Request] = deque()
+```
+
+why did we need these queues?
+
+say our waiting queue looks like this -
+
+waiting = [C, D, E]
+
+C is waiting for its structured output grammar to compile.
+
+if we simply skip C using continue without removing it, the next time we peek at the queue we'll get C again!
+
+so we temporarily move C out of the way.
+
+waiting = [D, E]
+step_skipped_waiting = [C]
+
+we can now try scheduling D and E. at the end of the waiting loop, we put C back.
+
+each of the three waiting queues has its own temporary deque for this purpose.
+
+
+now do we have enough capacity?
+
+
+```python
+num_running = len(self.running) + self.num_waiting_for_streaming_input
+loads_only = (
+    num_running >= self.max_num_active_reqs or token_budget <= 0
+)
+```
+
+we have 2 running requests, a limit of 3 and 4 tokens left. we can admit C. notice how we also count sessions waiting for streaming input. they still hold a slot.
+
+if loads_only = False, we have an available request slot and some token budget remaining.
