@@ -373,3 +373,210 @@ loads_only = (
 we have 2 running requests, a limit of 3 and 4 tokens left. we can admit C. notice how we also count sessions waiting for streaming input. they still hold a slot.
 
 if loads_only = False, we have an available request slot and some token budget remaining.
+
+##### block 8 - which waiting queue do we check first?
+
+```python
+request_queue = self.kv_holding_waiting
+if not request_queue and self._pause_state == PauseState.UNPAUSED:
+    request_queue = self._next_waiting_queue(take_async_kv)
+```
+
+we check `self.kv_holding_waiting` first. if it's empty and the scheduler is unpaused, we choose between `self.waiting` and `self.async_kv_waiting`. in our local example only `self.waiting` has requests.
+
+so when `loads_only = False` and we have room to admit another request, our local example looks like this -
+
+```text
+self.kv_holding_waiting = []
+self.async_kv_waiting   = []
+self.waiting            = [C, D]
+```
+
+we end up picking `self.waiting`. but why do we even need the other two queues?
+
+**1. what is an async kv load?**
+
+lets take a separate example with 2 gpus. say a user sends a 1000 token prompt. gpu 0 does the prefill and gpu 1 is going to do the decode.
+
+```text
+    gpu 0                              gpu 1
++-------------+                    +-------------+
+|   prefill   |                    |   decode    |
+|             |    kv transfer     |             |
+|   kv cache  | -----------------> |   kv cache  |
++-------------+                    +-------------+
+```
+
+gpu 0 has already computed the kv for the prompt. to continue generating tokens on gpu 1, we need to get that kv over to gpu 1. while the transfer is happening, gpu 1 can keep working on other requests.
+
+**2. why do we need `self.async_kv_waiting`?**
+
+say we're the scheduler on gpu 1 and we allow one async kv load at a time. B and C need kv from gpu 0. D can run locally.
+
+imagine we put all 3 requests in a single queue in the order they arrived -
+
+```text
+waiting = [B, C, D]
+```
+
+we start B's transfer. next up is C, but B is already using the only transfer slot. if we stop looking here, D ends up waiting for a transfer it doesn't even need. this is called **head-of-line blocking**.
+
+when we limit async loads, vllm can separate requests that might need a transfer. before starting B's transfer we'd have -
+
+```text
+self.async_kv_waiting = [B, C]
+self.waiting          = [D]
+```
+
+[`_next_waiting_queue()`](https://github.com/vllm-project/vllm/blob/20c2094c5ae9e23876bd77b1806100522e244068/vllm/v1/core/sched/scheduler.py#L3258-L3268) compares the requests at the front of these two queues. under fcfs, B arrived first so we pick B.
+
+once B's transfer starts and we find that C needs a transfer too, we set `take_async_kv = False` for the rest of this scan. C stays at the front of `self.async_kv_waiting` and we can still try D.
+
+**3. where did B go?**
+
+before we can start copying B's kv to gpu 1 we need somewhere to put it. say gpu 1 has 8 free kv blocks and we need 6 of them for B.
+
+```text
+before allocation     [ ][ ][ ][ ][ ][ ][ ][ ]    8 free
+transfer in progress  [B][B][B][B][B][B][ ][ ]    2 free
+```
+
+B already holds 6 blocks but we can't decode using kv that hasn't arrived yet. we set its status to `WAITING_FOR_REMOTE_KVS` and put it in `self.kv_holding_waiting` when we requeue requests at the end of the scan.
+
+**4. why check `self.kv_holding_waiting` first?**
+
+say D needs 5 blocks to get started. we were able to check D while B's transfer was in progress, but we only had 2 free blocks so D had to wait.
+
+now B's transfer has finished and it needs just 1 more block to run. here's what we see on the next call to `schedule()` -
+
+```text
+self.kv_holding_waiting = [B]
+self.async_kv_waiting   = [C]
+self.waiting            = [D]
+```
+
+- if we try D first, we still can't allocate 5 blocks. allocation fails and we break out of the waiting loop before we even get to B.
+- if we try B first, we can give it the extra block and start decoding. once B finishes and releases its blocks, D has a chance to run.
+
+what if B's transfer is still in progress when we check? we temporarily skip B and keep looking. this is where the `step_skipped_kv_holding` deque from block 7 comes in.
+
+so for B the sequence of events looks like this -
+
+```text
+async_kv_waiting
+       |  allocate blocks and start the transfer
+       v
+kv_holding_waiting
+       |  transfer completes and B gets admitted
+       v
+    running
+```
+
+back to our original example. everything happens locally, so we go straight from `self.waiting` to `self.running` once we admit a request. lets see what happens when we peek at C.
+
+##### block 9
+
+we've picked `self.waiting` in block 8. A and B are running, we have 4 tokens left in the budget and room for one more request.
+
+**1. why peek before we pop?**
+
+```python
+request = request_queue.peek_request()
+request_id = request.request_id
+```
+
+say we start with `self.waiting = [C, D]`. what would each of these calls do?
+
+| call | request returned | queue after the call |
+|---|---|---|
+| `peek_request()` | C | [C, D] |
+| `pop_request()` | C | [D] |
+
+we want to look at C first. we still have to figure out if it's ready to run and if we can allocate the kv blocks it needs.
+
+**2. what could C be waiting for?**
+
+```python
+ready_to_schedule = self._handle_blocked_waiting_request(request)
+if not ready_to_schedule:
+    skip_request(request_queue)
+    continue
+```
+
+a fresh request can already be in the queue while we're still preparing it. `_handle_blocked_waiting_request()` checks for 3 blocked states -
+
+| request status | what are we waiting for? |
+|---|---|
+| `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR` | the grammar for the requested output format (e.g. a json schema) to finish compiling |
+| `WAITING_FOR_REMOTE_KVS` | the kv transfer from block 8 to finish |
+| `WAITING_FOR_STREAMING_REQ` | the client to send the next chunk of input |
+
+for a regular request in the `WAITING` state this function returns `True`.
+
+**3. what happens if C isn't ready?**
+
+say C is waiting for its structured output grammar to compile. if we leave it at the front and just do a `continue`, who do we get the next time we peek? C again!
+
+so the first thing [`skip_request()`](https://github.com/vllm-project/vllm/blob/20c2094c5ae9e23876bd77b1806100522e244068/vllm/v1/core/sched/scheduler.py#L1198-L1210) does is pop C and record that we skipped it -
+
+```python
+request_to_skip = from_queue.pop_request()
+self.deferred_waiting.add(request_to_skip)
+```
+
+remember the temporary queues from block 7? C came from `self.waiting` and doesn't hold any kv blocks, so we end up in the last branch -
+
+```python
+step_skipped_waiting.appendleft(request_to_skip)
+```
+
+our state now looks like this -
+
+```text
+self.waiting          = [D]
+step_skipped_waiting  = [C]
+self.deferred_waiting = {C}
+```
+
+now `continue` takes us back to the top of the waiting loop **inside the same call to `schedule()`**. the next time we peek, we get D. if we used `break` here we'd exit the loop and D would miss its chance to run in this batch.
+
+**4. how does C get back into the queue?**
+
+at the end of the waiting loop we do this -
+
+```python
+if step_skipped_waiting:
+    self.waiting.prepend_requests(step_skipped_waiting)
+```
+
+say D's 2 prompt tokens fit and we admit it. here's what we end up with -
+
+```text
+self.running          = [A, B, D]
+self.waiting          = [C]
+self.deferred_waiting = {C}
+token_budget          = 2
+```
+
+why is C in two places? `self.waiting` tells us where to pick C up again. `self.deferred_waiting` is a set that tracks which requests are blocked or were skipped. we still have just one waiting request.
+
+**5. can we still skip a request after the readiness check?**
+
+```python
+if request.num_stale_output_tokens and not request.drop_stale_output:
+    skip_request(request_queue)
+    continue
+```
+
+say we preempted a request while the gpu was still generating a token for it. if we're going to deliver that token, we wait for it to come back. otherwise we could resume the request and sample the same position twice.
+
+```python
+if self.lora_config and waiting_lora_blocked(request):
+    skip_request(request_queue)
+    continue
+```
+
+say we can use 2 distinct lora adapters at a time. A uses adapter 1 and B uses adapter 2. C needs adapter 3, but D also uses adapter 1. we can skip C and try D since D can reuse an adapter we're already using.
+
+back to our original example. C is ready and passes both checks. it's still at the front of `self.waiting`. before we pop it, lets see how much of its prompt we actually need to compute.
+
