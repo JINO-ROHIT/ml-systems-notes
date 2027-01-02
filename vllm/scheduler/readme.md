@@ -580,3 +580,270 @@ say we can use 2 distinct lora adapters at a time. A uses adapter 1 and B uses a
 
 back to our original example. C is ready and passes both checks. it's still at the front of `self.waiting`. before we pop it, lets see how much of its prompt we actually need to compute.
 
+
+##### block 10 - how much of C's prompt can we reuse?
+
+A and B have already taken up 4 of our 8 tokens. C is at the front of `self.waiting` with a 20 token prompt. can we finish C's prefill with just 4 tokens left in the budget?
+
+**1. what is prefix caching?**
+
+say we processed a request X earlier and now C comes in with the same system prompt but a different question.
+
+```text
+X    [you are a physics tutor ...][what is gravity? ]
+C    [you are a physics tutor ...][what is friction?]
+      <--- same first 16 tokens --> <--- 4 tokens --->
+```
+
+assume these are the token counts after tokenization. when we processed X we already computed the kv for the first 16 tokens. if those blocks are still in the cache, why compute them again for C?
+
+the order matters here. in a causal transformer the first 16 tokens can't attend to the question that comes after them. changing the question leaves their kv unchanged. if we changed the first token instead, even the tokens that stayed the same could now have different kv.
+
+**2. check the local prefix cache**
+
+we enter the [prefix lookup](https://github.com/vllm-project/vllm/blob/20c2094c5ae9e23876bd77b1806100522e244068/vllm/v1/core/sched/scheduler.py#L1271-L1295) when `request.num_computed_tokens == 0`. how can that be 0 if we just said we've already computed 16 tokens?
+
+this is the first time we're scheduling C. its own counter starts at 0. we still need to find out how much work we can reuse from X.
+
+```python
+(
+    new_computed_blocks,
+    num_new_local_computed_tokens,
+    request.shared_prefix_boundary,
+    hit_diverged,
+) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+```
+
+say each kv block holds 4 tokens. lets label C's tokens a through t.
+
+```text
+[a b c d] [e f g h] [i j k l] [m n o p] [q r s t]
+ block 0   block 1   block 2   block 3    still need
+ <---------- 16 cached tokens -------->   to compute
+```
+
+- `new_computed_blocks` gives us references to the 4 existing blocks. we haven't allocated any new blocks for C yet.
+- `num_new_local_computed_tokens` tells us how many tokens those blocks cover. 4 blocks x 4 tokens = 16.
+- `request.shared_prefix_boundary` and `hit_diverged` help handle shared prefix checkpoints and differences in cache hits across cache groups. we can leave these aside for our regular transformer example.
+
+**3. what if some of the kv is on another gpu?**
+
+remember the kv connector from block 8? we can ask it how much more of the prompt it can supply, starting from the last full block we found locally.
+
+```python
+ext_tokens, load_kv_async = (
+    self.connector.get_num_new_matched_tokens(
+        request, block_aligned_local
+    )
+)
+```
+
+say we have the first 8 tokens locally and another instance has the first 16. how many tokens can we reuse?
+
+```text
+positions      1–8       9–16      17–20
+local         [cached]
+remote        [cached]  [cached]
+what we use   [local ]  [fetch ]  [compute]
+```
+
+we only need 8 additional tokens from the remote instance. counting the first 8 twice would give us 24 cached tokens for a 20 token prompt!
+
+```python
+num_computed_tokens = (
+    num_new_local_computed_tokens + num_external_computed_tokens
+)
+assert num_computed_tokens <= request.num_tokens
+```
+
+if `load_kv_async` is true, finding a match doesn't mean the kv has arrived. we set `num_new_tokens = 0` for C this round and allocate space for the transfer. we can try D while we wait.
+
+**4. how much work is left for C?**
+
+back to our local example. we have 16 tokens locally and 0 remotely. assuming no replay is needed, the line that decides how much work is left is -
+
+```python
+num_new_tokens = request.num_tokens - num_computed_tokens
+```
+
+20 - 16 = 4. why use `request.num_tokens` here instead of `request.num_prompt_tokens`? a preempted request can already have output tokens. we'd need to include those when rebuilding its kv.
+
+now what if we didn't find any of C's prompt in the cache? we'd have 20 tokens left to compute. with chunked prefill enabled we still have to fit this chunk into the remaining budget -
+
+```python
+num_new_tokens = min(num_new_tokens, request_token_budget)
+```
+
+| | 16 token cache hit | cache miss |
+|---|---:|---:|
+| tokens left to compute | 4 | 20 |
+| tokens we schedule this round | 4 | 4 |
+| tokens we feed the model | q r s t | a b c d |
+| prompt tokens left after this round | 0 | 16 |
+| can we sample C's first output token this round? | yes | no |
+
+we spent the same 4 tokens in both cases. the difference is **which 4 tokens** we processed. with the cache hit we got all the way to t, the last token of the prompt.
+
+**5. didn't we already call `allocate_slots()` in block 5?**
+
+yes, for A and B. those requests were already running. for C we also need to tell the kv cache manager which existing blocks to reuse. look at these two arguments in the [second call to `allocate_slots()`](https://github.com/vllm-project/vllm/blob/20c2094c5ae9e23876bd77b1806100522e244068/vllm/v1/core/sched/scheduler.py#L1661-L1680) -
+
+```python
+num_new_computed_tokens=num_new_local_computed_tokens,
+new_computed_blocks=new_computed_blocks,
+```
+
+the first gives us the count (16) and the second tells us where the kv for those 16 tokens lives. with no speculative lookahead, we only need one more block for C.
+
+```text
+C's block table after a successful allocation
+
+block 0    [a][b][c][d]    reused
+block 1    [e][f][g][h]    reused
+block 2    [i][j][k][l]    reused
+block 3    [m][n][o][p]    reused
+block 4    [ ][ ][ ][ ]    reserved for q, r, s and t
+```
+
+why is block 4 still empty? we're inside `schedule()`. we've decided where the kv will go. the model runner still has to compute it.
+
+there are three cases worth looking at around the [waiting allocation](https://github.com/vllm-project/vllm/blob/20c2094c5ae9e23876bd77b1806100522e244068/vllm/v1/core/sched/scheduler.py#L1658-L1778) -
+
+- allocation fails - we break out of the waiting loop. C stays in the queue. we can still run A and B.
+- async kv transfer - we allocate space for the incoming kv, set the status to `WAITING_FOR_REMOTE_KVS` and schedule 0 input tokens for C. we can spend the remaining budget on D.
+- local hit and allocation succeeds - we can finally move C into `self.running`.
+
+##### block 11 - when does C actually enter the running list?
+
+at the end of block 10 we've found 16 cached tokens for C and allocated one more block for the remaining 4 tokens. A and B have already used 4 of our 8 tokens. here's where we are -
+
+```text
+self.running = [A, B]
+self.waiting = [C, D]
+token_budget = 4
+input_budget = 4
+```
+
+**1. move C from waiting to running**
+
+remember how we only peeked at C in block 9? now that we know we can schedule it, we can finally pop it.
+
+```python
+request = request_queue.pop_request()
+self.deferred_waiting.discard(request)
+self.running.append(request)
+```
+
+- `pop_request()` returns C and leaves D at the front of `self.waiting`.
+- `discard(request)` removes C from the deferred set if we skipped it earlier. if C was never in the set, nothing happens.
+- `append(request)` adds C to the running list. we now have `[A, B, C]`.
+
+**2. why add C to another list?**
+
+```python
+scheduled_new_reqs.append(request)
+```
+
+didn't we just add C to `self.running`? why do we need `scheduled_new_reqs` as well?
+
+| list | requests | what does it tell us? |
+|---|---|---|
+| `self.running` | A, B, C | who has a running slot? |
+| `scheduled_running_reqs` | A, B | who did we pick from the running list this iteration? |
+| `scheduled_new_reqs` | C | who did we admit from a waiting queue this iteration? |
+
+the model runner already knows about A and B from earlier iterations. it's seeing C for the first time, so we need to send C's prompt, sampling parameters and block ids. this also explains the next few lines.
+
+**3. which kv blocks do we send?**
+
+```python
+if self.lora_config and request.lora_request:
+    scheduled_loras.add(request.lora_request.lora_int_id)
+req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
+    request_id
+)
+```
+
+if C uses a lora adapter we record its id so we can check the adapter limit for the next request. now look at `get_blocks(request_id)`. remember what we did for A and B in block 6?
+
+```python
+req_to_new_blocks[request_id] = new_blocks
+```
+
+why can't we just do the same thing for C?
+
+```text
+C's block ids       [0] [1] [2] [3] [4]
+                     <--- reused -->  ^
+                                      only new block
+```
+
+if we only sent block 4, the model runner would know where to write the kv for q, r, s and t. but where would it read the kv for the first 16 tokens from?
+
+so for C we send the entire block table. for A and B the worker already has their previous block tables, so we only need to send the updates.
+
+**4. how much budget do we have left?**
+
+```python
+num_scheduled_tokens[request_id] = num_new_tokens
+token_budget -= num_new_tokens
+input_budget -= num_new_tokens + draft_slots
+```
+
+we're scheduling 4 tokens for C and speculative decoding is off, so `draft_slots = 0`.
+
+```text
+num_scheduled_tokens = {"A": 1, "B": 3, "C": 4}
+token_budget         = 4 - 4     = 0
+input_budget         = 4 - 4 - 0 = 0
+```
+
+**5. why is the computed token count still 16?**
+
+```python
+request.status = RequestStatus.RUNNING
+request.num_computed_tokens = num_computed_tokens
+```
+
+we have 16 cached tokens and we just scheduled 4 more. shouldn't `request.num_computed_tokens` be 20?
+
+the model runner needs two pieces of information. where do i start reading C's input and how many tokens do i read?
+
+```text
+token position     0  1  2  ...  15 | 16  17  18  19
+C's prompt         a  b  c  ...   p |  q   r   s   t
+                   <--- cached ---> | <-- process -->
+```
+
+the starting position is 16 and `num_scheduled_tokens["C"]` is 4. so the input for this step is `request.all_token_ids[16:20]`, which gives us q, r, s and t.
+
+if we advanced the counter to 20 before building `SchedulerOutput`, we'd be pointing past the end of the prompt. once we've recorded the starting position in the output, `_update_after_schedule()` advances the scheduler's counter to 20.
+
+what if C had no cache hit? we'd still schedule 4 tokens for C and move it into `self.running`. the difference is that C would have 16 prompt tokens left for subsequent iterations. this is also how our 10000 token prompt ends up in the running loop on iteration 2.
+
+**6. what happens to the requests we skipped?**
+
+after the waiting loop we put back the requests we skipped. notice where the new async loads end up -
+
+```python
+if step_skipped_kv_holding:
+    self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
+for request in step_started_kv_loads:
+    self.kv_holding_waiting.add_request(request)
+if step_skipped_waiting:
+    self.waiting.prepend_requests(step_skipped_waiting)
+if step_skipped_async_kv:
+    self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
+```
+
+`step_started_kv_loads` holds requests that acquired blocks during this scan. next time around we'll check them in `kv_holding_waiting` along with the other requests that already hold blocks.
+
+did we skip D in our example? we never even peeked at D. by the time we admitted C, we'd used all 8 tokens and all 3 running slots. D stayed in `self.waiting` the whole time.
+
+```text
+self.running           = [A, B, C]
+self.waiting           = [D]
+scheduled_running_reqs = [A, B]
+scheduled_new_reqs     = [C]
+preempted_reqs         = []
+```
